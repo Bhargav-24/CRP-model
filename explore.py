@@ -1,129 +1,178 @@
 from __future__ import annotations
 
-import argparse
+from collections import defaultdict, deque
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 
+USECOLS = [
+    "White",
+    "Black",
+    "Result",
+    "UTCDate",
+    "UTCTime",
+    "WhiteElo",
+    "BlackElo",
+    "ECO",
+    "Opening",
+    "TimeControl",
+]
+
 RESULT_MAP = {"1-0": 2, "1/2-1/2": 1, "0-1": 0}
 
 
-def parse_time_control(value: object) -> tuple[float, float]:
-    """
-    Parse common chess time-control formats into:
-      - base_seconds
-      - increment_seconds
+def parse_time_control(tc: object) -> tuple[float, float, str]:
+    if pd.isna(tc):
+        return np.nan, np.nan, "unknown"
 
-    Examples:
-      "600+0"   -> (600, 0)
-      "300+5"   -> (300, 5)
-      "40/7200" -> (7200, 0)
-      "600"     -> (600, 0)
-
-    Unknown / invalid values return (nan, nan).
-    """
-    if pd.isna(value):
-        return np.nan, np.nan
-
-    s = str(value).strip()
+    s = str(tc).strip()
     if not s or s == "-":
-        return np.nan, np.nan
+        return np.nan, np.nan, "unknown"
 
-    # Some datasets use formats like "40/7200:3600"
-    # We keep the first segment for base parsing.
     s = s.split(":")[0]
-
     base = s
     inc = "0"
 
     if "+" in s:
         base, inc = s.split("+", 1)
 
-    # Formats like "40/7200"
     if "/" in base:
         base = base.split("/")[-1]
 
     try:
-        base_seconds = float(base)
+        base_sec = float(base)
     except ValueError:
-        base_seconds = np.nan
+        base_sec = np.nan
 
     try:
-        increment_seconds = float(inc)
+        inc_sec = float(inc)
     except ValueError:
-        increment_seconds = np.nan
+        inc_sec = np.nan
 
-    return base_seconds, increment_seconds
+    if pd.isna(base_sec):
+        bucket = "unknown"
+    elif base_sec <= 180:
+        bucket = "bullet"
+    elif base_sec <= 600:
+        bucket = "blitz"
+    elif base_sec <= 1800:
+        bucket = "rapid"
+    else:
+        bucket = "classical"
+
+    return base_sec, inc_sec, bucket
 
 
-def load_and_clean(path: str | Path, max_rows: int | None = None) -> pd.DataFrame:
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"Input file not found: {path}")
+def load_raw(path: str | Path) -> pd.DataFrame:
+    df = pd.read_csv(path, usecols=USECOLS, low_memory=False)
 
-    df = pd.read_csv(path)
+    df["ECO"] = df["ECO"].fillna("Unknown").astype(str)
+    df["Opening"] = df["Opening"].fillna("Unknown").astype(str)
+    df["TimeControl"] = df["TimeControl"].fillna("Unknown").astype(str)
 
-    # Keep only valid rows.
-    needed = ["Result", "TimeControl", "WhiteElo", "BlackElo", "White", "Black", "ECO", "UTCDate", "UTCTime"]
-    missing_cols = [c for c in needed if c not in df.columns]
-    if missing_cols:
-        raise ValueError(f"Missing required columns: {missing_cols}")
-
-    df = df[df["TimeControl"].notna()]
-    df = df[df["TimeControl"] != "-"]
+    df = df[df["TimeControl"].notna() & (df["TimeControl"] != "-")].copy()
 
     df["Res"] = df["Result"].map(RESULT_MAP)
-    df = df.dropna(subset=["Res"])
+    df = df.dropna(subset=["Res"]).copy()
 
-    # Make numeric columns safe.
-    for col in ["WhiteElo", "BlackElo"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["WhiteElo", "BlackElo"])
+    df["WhiteElo"] = pd.to_numeric(df["WhiteElo"], errors="coerce")
+    df["BlackElo"] = pd.to_numeric(df["BlackElo"], errors="coerce")
+    df = df.dropna(subset=["WhiteElo", "BlackElo"]).copy()
 
-    # Parse timestamp and sort chronologically.
-    df["DT"] = pd.to_datetime(df["UTCDate"].astype(str) + " " + df["UTCTime"].astype(str), errors="coerce")
-    df = df.dropna(subset=["DT"])
-    df = df.sort_values("DT").reset_index(drop=True)
+    df["DT"] = pd.to_datetime(
+        df["UTCDate"].astype(str) + " " + df["UTCTime"].astype(str),
+        errors="coerce",
+    )
+    df = df.dropna(subset=["DT"]).copy()
 
-    # Simple, leakage-free pre-game features.
-    df["EloD"] = df["WhiteElo"] - df["BlackElo"]
-    df["AvgE"] = (df["WhiteElo"] + df["BlackElo"]) / 2.0
+    all_p = pd.concat([df["White"], df["Black"]])
+    valid = all_p.value_counts()[all_p.value_counts() >= 7].index
+    df = df[
+        df["White"].isin(valid) &
+        df["Black"].isin(valid)
+    ]
 
-    tc_parsed = df["TimeControl"].apply(parse_time_control)
-    df["TCBase"] = tc_parsed.apply(lambda x: x[0])
-    df["TCInc"] = tc_parsed.apply(lambda x: x[1])
-
-    df["Year"] = df["DT"].dt.year
-    df["Month"] = df["DT"].dt.month
-    df["DayOfWeek"] = df["DT"].dt.dayofweek
-    df["Hour"] = df["DT"].dt.hour
-
-    # Optional size cap: keep the most recent rows so ordering stays valid.
-    if max_rows is not None and max_rows > 0 and len(df) > max_rows:
-        df = df.tail(max_rows).reset_index(drop=True)
-
-    return df
+    return df.sort_values("DT").reset_index(drop=True)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Clean chess dataset without leakage-prone features.")
-    parser.add_argument("--input", default="data/chess_games.csv", help="Path to raw chess CSV")
-    parser.add_argument("--output", default="data/ctx.parquet", help="Path to cleaned parquet output")
-    parser.add_argument("--max-rows", type=int, default=None, help="Keep only the most recent N rows")
-    args = parser.parse_args()
+def build_features(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
 
-    df = load_and_clean(args.input, max_rows=args.max_rows)
+    # Fair White's first-move advantage a bit.
+    df["WhiteAdjElo"] = df["WhiteElo"] + 35.0
+    df["EloD"] = df["WhiteAdjElo"] - df["BlackElo"]
+    df["AvgE"] = (df["WhiteAdjElo"] + df["BlackElo"]) / 2.0
 
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(out, index=False)
+    parsed = df["TimeControl"].apply(parse_time_control)
+    df["BaseSec"] = parsed.apply(lambda x: x[0]).astype("float32")
+    df["IncSec"] = parsed.apply(lambda x: x[1]).astype("float32")
+    df["TimeBucket"] = parsed.apply(lambda x: x[2]).astype("string")
 
-    print(f"Saved cleaned dataset to: {out}")
-    print(f"Rows: {len(df):,}")
-    print(f"Columns: {len(df.columns):,}")
+    # Global ECO rate from past rows only.
+    df["_white_win"] = (df["Res"] == 2).astype(np.int8)
+    eco_grp = df.groupby("ECO", sort=False)
+    eco_wins_before = eco_grp["_white_win"].cumsum() - df["_white_win"]
+    eco_games_before = eco_grp.cumcount()
+    df["EcoGlobalRate"] = ((eco_wins_before + 1.0) / (eco_games_before + 2.0)).astype("float32")
+
+    # Last-12 ECO mastery for White and Black, past-only.
+    white_score = df["Res"].map({2: 1.0, 1: 0.5, 0: 0.0}).astype("float32")
+    black_score = 1.0 - white_score
+
+    w_hist: dict[tuple[str, str], deque] = defaultdict(lambda: deque(maxlen=12))
+    b_hist: dict[tuple[str, str], deque] = defaultdict(lambda: deque(maxlen=12))
+
+    w_rates, b_rates = [], []
+
+    for row, ws, bs in zip(df.itertuples(index=False), white_score.tolist(), black_score.tolist()):
+        wk = (row.White, row.ECO)
+        bk = (row.Black, row.ECO)
+
+        wq = w_hist[wk]
+        bq = b_hist[bk]
+
+        w_rate = (sum(wq) + 1.0) / (len(wq) + 2.0) if len(wq) else 0.5
+        b_rate = (sum(bq) + 1.0) / (len(bq) + 2.0) if len(bq) else 0.5
+
+        w_rates.append(w_rate)
+        b_rates.append(b_rate)
+
+        wq.append(float(ws))
+        bq.append(float(bs))
+
+    df["W_ECO12"] = pd.Series(w_rates, index=df.index).astype("float32")
+    df["B_ECO12"] = pd.Series(b_rates, index=df.index).astype("float32")
+    df["MGap"] = (df["W_ECO12"] - df["B_ECO12"]).astype("float32")
+
+    out_cols = [
+        "DT",
+        "WhiteElo",
+        "BlackElo",
+        "WhiteAdjElo",
+        "EloD",
+        "AvgE",
+        "TimeControl",
+        "TimeBucket",
+        "BaseSec",
+        "IncSec",
+        "ECO",
+        "Opening",
+        "EcoGlobalRate",
+        "W_ECO12",
+        "B_ECO12",
+        "MGap",
+        "Res",
+    ]
+    return df[out_cols].copy()
 
 
-if __name__ == "__main__":
-    main()
+df = load_raw("data/chess_games.csv")
+df = build_features(df)
+
+df.to_csv("data/clean_games.csv", index=False)
+
+print("Saved: data/clean_games.csv")
+print(f"Rows: {len(df):,}")
+print(df["Res"].value_counts().sort_index())

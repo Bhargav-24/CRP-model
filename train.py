@@ -1,127 +1,137 @@
 from __future__ import annotations
 
-import argparse
-from pathlib import Path
-
 import joblib
+import lightgbm as lgb
 import pandas as pd
-import xgboost as xgb
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import TimeSeriesSplit, cross_val_score
+from sklearn.metrics import accuracy_score, classification_report, log_loss
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 
-NUMERIC_FEATURES = [
+TIME_COL = "DT"
+TARGET = "Res"
+
+NUM_FEATURES = [
     "WhiteElo",
     "BlackElo",
+    "WhiteAdjElo",
     "EloD",
     "AvgE",
-    "TCBase",
-    "TCInc",
-    "Year",
-    "Month",
-    "DayOfWeek",
-    "Hour",
+    "BaseSec",
+    "IncSec",
+    "EcoGlobalRate",
+    "W_ECO12",
+    "B_ECO12",
+    "MGap",
 ]
 
-CATEGORICAL_FEATURES = [
-    "ECO",
-]
+CAT_FEATURES = ["TimeBucket", "ECO", "Opening"]
 
 
-def build_pipeline(random_state: int = 42) -> Pipeline:
-    numeric_pipe = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="median")),
-        ]
-    )
+def split_chrono(df: pd.DataFrame, train_frac: float = 0.70, valid_frac: float = 0.15):
+    n = len(df)
+    train_end = int(n * train_frac)
+    valid_end = int(n * (train_frac + valid_frac))
 
-    categorical_pipe = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore")),
-        ]
-    )
+    if train_end <= 0 or valid_end <= train_end or valid_end >= n:
+        raise ValueError("Bad split fractions")
 
-    preprocess = ColumnTransformer(
-        transformers=[
-            ("num", numeric_pipe, NUMERIC_FEATURES),
-            ("cat", categorical_pipe, CATEGORICAL_FEATURES),
-        ],
-        remainder="drop",
-        sparse_threshold=0.3,
-    )
-
-    model = xgb.XGBClassifier(
-        objective="multi:softprob",
-        num_class=3,
-        n_estimators=400,
-        learning_rate=0.05,
-        max_depth=6,
-        min_child_weight=1,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=1.0,
-        reg_lambda=2.0,
-        tree_method="hist",
-        eval_metric="mlogloss",
-        random_state=random_state,
-        n_jobs=-1,
-    )
-
-    return Pipeline(
-        steps=[
-            ("preprocess", preprocess),
-            ("model", model),
-        ]
-    )
+    return df.iloc[:train_end].copy(), df.iloc[train_end:valid_end].copy(), df.iloc[valid_end:].copy()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a leakage-safe chess outcome model.")
-    parser.add_argument("--input", default="data/ctx.parquet", help="Path to cleaned parquet")
-    parser.add_argument("--model-out", default="model.pkl", help="Where to save the trained pipeline")
-    parser.add_argument("--cv-splits", type=int, default=5, help="Number of time-series CV splits")
-    parser.add_argument("--random-state", type=int, default=42)
-    args = parser.parse_args()
+df = pd.read_csv("data/clean_games.csv", low_memory=False)
 
-    path = Path(args.input)
-    if not path.exists():
-        raise FileNotFoundError(f"Input file not found: {path}")
+df[TIME_COL] = pd.to_datetime(df[TIME_COL], errors="coerce")
+df = df.dropna(subset=[TIME_COL]).sort_values(TIME_COL).reset_index(drop=True)
 
-    df = pd.read_parquet(path)
+required = set(NUM_FEATURES + CAT_FEATURES + [TARGET])
+missing = sorted(required - set(df.columns))
+if missing:
+    raise ValueError(f"Missing columns: {missing}")
 
-    needed = NUMERIC_FEATURES + CATEGORICAL_FEATURES + ["Res", "DT"]
-    missing = [c for c in needed if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing required columns in cleaned dataset: {missing}")
+train_df, valid_df, test_df = split_chrono(df, 0.70, 0.15)
 
-    # Make sure rows are ordered in time.
-    df = df.sort_values("DT").reset_index(drop=True)
+X_train = train_df[NUM_FEATURES + CAT_FEATURES]
+y_train = train_df[TARGET].astype(int)
 
-    X = df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
-    y = df["Res"].astype(int)
+X_valid = valid_df[NUM_FEATURES + CAT_FEATURES]
+y_valid = valid_df[TARGET].astype(int)
 
-    pipe = build_pipeline(random_state=args.random_state)
+X_test = test_df[NUM_FEATURES + CAT_FEATURES]
+y_test = test_df[TARGET].astype(int)
 
-    tscv = TimeSeriesSplit(n_splits=args.cv_splits)
-    print("Running time-series cross-validation...")
-    cv_scores = cross_val_score(pipe, X, y, cv=tscv, scoring="accuracy", n_jobs=None)
+preprocess = ColumnTransformer(
+    transformers=[
+        ("num", SimpleImputer(strategy="median"), NUM_FEATURES),
+        (
+            "cat",
+            Pipeline([
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore"))
+            ]),
+            CAT_FEATURES
+        ),
+    ]
+)
 
-    print(f"CV accuracy: {cv_scores.mean():.4f} (+/- {cv_scores.std():.4f})")
-    print(f"Fold scores: {', '.join(f'{s:.4f}' for s in cv_scores)}")
+X_train_t = preprocess.fit_transform(X_train)
+X_valid_t = preprocess.transform(X_valid)
+X_test_t = preprocess.transform(X_test)
 
-    print("Fitting final model on all available data...")
-    pipe.fit(X, y)
+model = lgb.LGBMClassifier(
+    objective="multiclass",
+    num_class=3,
+    n_estimators=2000,
+    learning_rate=0.03,
+    num_leaves=63,
+    min_child_samples=25,
+    subsample=0.85,
+    subsample_freq=1,
+    colsample_bytree=0.85,
+    random_state=42,
+    n_jobs=-1,
+    verbose=-1
+)
 
-    out = Path(args.model_out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipe, out)
+print(f"Train rows: {len(train_df):,}")
+print(f"Valid rows: {len(valid_df):,}")
+print(f"Test rows : {len(test_df):,}")
+print("Training LightGBM...")
 
-    print(f"Saved trained pipeline to: {out}")
+model.fit(
+    X_train_t,
+    y_train,
+    eval_set=[(X_valid_t, y_valid)],
+    eval_metric="multi_logloss",
+    callbacks=[
+        lgb.early_stopping(100),
+        lgb.log_evaluation(period=100)
+    ]
+)
 
+valid_pred = model.predict(X_valid_t)
+test_pred = model.predict(X_test_t)
+test_proba = model.predict_proba(X_test_t)
 
-if __name__ == "__main__":
-    main()
+print(f"\nValidation accuracy: {accuracy_score(y_valid, valid_pred):.4f}")
+print(f"Test accuracy      : {accuracy_score(y_test, test_pred):.4f}")
+print(f"Test logloss       : {log_loss(y_test, test_proba, labels=model.classes_):.4f}")
+
+print("\nClass order:", list(model.classes_))
+print("\nClassification report on test:")
+print(classification_report(y_test, test_pred, digits=4))
+
+joblib.dump(
+    {
+        "preprocess": preprocess,
+        "model": model,
+        "num_features": NUM_FEATURES,
+        "cat_features": CAT_FEATURES,
+        "classes_": model.classes_,
+    },
+    "model.pkl"
+)
+
+print("\nSaved model bundle to: model.pkl")
